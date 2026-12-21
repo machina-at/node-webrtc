@@ -64,8 +64,11 @@ function main() {
     // Explicitly find the real rc.exe from the Windows SDK and pass it to
     // CMake, since cmake-js may still find the npm "rc" package otherwise.
     const { stdout } = spawnSync("where", ["rc.exe"], { encoding: "utf-8" });
-    if (stdout) {
-      args.push(`--CDCMAKE_RC_COMPILER="${stdout.replace(/\\/g, "/")}"`);
+    // `where` ends its output with a newline; passed on, it would cut the
+    // command line there and drop the arguments after it.
+    const rc = stdout && stdout.split(/\r?\n/)[0].trim();
+    if (rc) {
+      args.push(`--CDCMAKE_RC_COMPILER="${rc.replace(/\\/g, "/")}"`);
     }
   }
 
