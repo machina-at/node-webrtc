@@ -44,19 +44,31 @@ DCX_BBR3=1 DCX_PACING=1 node app.js
 ```
 
 Measured between two containers with netem (100 Mbit/s, queue of 2 BDP),
-median of 3 runs, time to fetch 1 MB over a data channel:
+time to fetch 1 MB over a data channel, median of 3 runs (min–max in
+parentheses):
 
-| RTT / loss   | default | `DCX_QUICHE` + pacing | `DCX_BBR3` + pacing |
-| ------------ | ------- | --------------------- | ------------------- |
-| 2 ms / 0 %   | 122 ms  | 114 ms                | 103 ms              |
-| 20 ms / 1 %  | 2116 ms | 314 ms                | 270 ms              |
-| 40 ms / 1 %  | 4237 ms | 561 ms                | 319 ms              |
-| 100 ms / 0 % | 263 ms  | 197 ms                | 198 ms              |
-| 100 ms / 1 % | 9768 ms | 1064 ms               | 432 ms              |
+| RTT / loss   | default                | `DCX_QUICHE` + pacing | `DCX_BBR3` + pacing |
+| ------------ | ---------------------- | --------------------- | ------------------- |
+| 2 ms / 0 %   | 121 ms (119–133)       | 103 ms (102–104)      | 103 ms (102–107)    |
+| 20 ms / 1 %  | 1640 ms (1592–2035)    | 209 ms (192–241)      | 173 ms (163–198)    |
+| 40 ms / 1 %  | 3909 ms (3570–4185)    | 463 ms (363–514)      | 213 ms (176–341)    |
+| 100 ms / 0 % | 239 ms (236–262)       | 196 ms (196–197)      | 196 ms (196–197)    |
+| 100 ms / 1 % | 10307 ms (10110–10405) | 1116 ms (1021–1147)   | 290 ms (290–319)    |
 
 The numbers come from netem only, not from real networks.
 
 How the port maps SCTP onto QUIC's model: each packet with DATA gets a QUIC
 packet number, a SACK acknowledges the packets whose TSNs it covers, and RTT is
-sampled only from packets that were never retransmitted (Karn). The QUIC
+sampled only from packets that were never retransmitted (Karn).
+
+With any of `DCX_QUICHE`, `DCX_QUICGO` or `DCX_BBR3` set, a retransmitted chunk
+gets a miss indication only from a SACK that newly acks a TSN sent after the
+retransmission. RFC 9260 section 7.2.4 counts misses from every SACK, also
+from those that left the peer before the retransmission could arrive. With a
+window of many packets, three such SACKs come within a fraction of the round
+trip, so the chunk was taken for lost and sent again while still on its way:
+at 100 ms / 1 % loss about a third of the packets were declared lost (netem
+dropped 1 %) and 1 MB took 1.5 times its size on the wire. BBRv3 read that as
+a loss rate far above its 2 % threshold and left STARTUP early, which made its
+times vary from one connection to the next. The QUIC
 sources live next to dcSCTP as `net/dcsctp/tx/dcx_q_*` and `dcx_bbr3_cc.*`.

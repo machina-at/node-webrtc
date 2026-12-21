@@ -7507,7 +7507,7 @@ index 0000000..628dd1b
 +
 +#endif  // NET_DCSCTP_TX_HYBRID_SLOW_START_H_
 diff --git a/net/dcsctp/tx/outstanding_data.cc b/net/dcsctp/tx/outstanding_data.cc
-index 558bdb4..c2e3813 100644
+index 558bdb4..675e7d6 100644
 --- a/net/dcsctp/tx/outstanding_data.cc
 +++ b/net/dcsctp/tx/outstanding_data.cc
 @@ -125,6 +125,7 @@ void OutstandingData::AckChunk(AckInfo& ack_info,
@@ -7518,13 +7518,20 @@ index 558bdb4..c2e3813 100644
      if (item.is_outstanding()) {
        unacked_payload_bytes_ -= item.data().size();
        unacked_packet_bytes_ -= serialized_size;
-@@ -260,9 +261,13 @@ void OutstandingData::NackBetweenAckBlocks(
+@@ -260,9 +261,20 @@ void OutstandingData::NackBetweenAckBlocks(
           tsn < cur_block_first_acked && tsn <= max_tsn_to_nack &&
           tsn < next_tsn();
           tsn = tsn.next_value()) {
 -      ack_info.has_packet_loss |=
 -          NackItem(tsn, /*retransmit_now=*/false,
 -                   /*do_fast_retransmit=*/!is_in_fast_recovery);
++      if (nack_retransmissions_after_newer_ack_) {
++        const std::optional<UnwrappedTSN>& before =
++            GetItem(tsn).retransmitted_before();
++        if (before.has_value() && ack_info.highest_tsn_acked < *before) {
++          continue;
++        }
++      }
 +      if (NackItem(tsn, /*retransmit_now=*/false,
 +                   /*do_fast_retransmit=*/!is_in_fast_recovery)) {
 +        ack_info.has_packet_loss = true;
@@ -7535,7 +7542,15 @@ index 558bdb4..c2e3813 100644
      }
      prev_block_last_acked = UnwrappedTSN::AddTo(cumulative_tsn_ack, block.end);
    }
-@@ -488,6 +493,18 @@ std::optional<UnwrappedTSN> OutstandingData::Insert(
+@@ -376,6 +388,7 @@ std::vector<std::pair<TSN, Data>> OutstandingData::ExtractChunksThatCanFit(
+     size_t serialized_size = GetSerializedChunkSize(item.data());
+     if (serialized_size <= max_size) {
+       item.MarkAsRetransmitted();
++      item.set_retransmitted_before(next_tsn());
+       result.emplace_back(tsn.Wrap(), item.data().Clone());
+       max_size -= serialized_size;
+       unacked_payload_bytes_ += item.data().size();
+@@ -488,6 +501,18 @@ std::optional<UnwrappedTSN> OutstandingData::Insert(
    return tsn;
  }
  
@@ -7554,7 +7569,7 @@ index 558bdb4..c2e3813 100644
  void OutstandingData::NackAll() {
    UnwrappedTSN tsn = last_cumulative_tsn_ack_;
    // A two-pass algorithm is needed, as NackItem will invalidate iterators.
-@@ -523,6 +540,18 @@ webrtc::TimeDelta OutstandingData::MeasureRTT(Timestamp now,
+@@ -523,6 +548,18 @@ webrtc::TimeDelta OutstandingData::MeasureRTT(Timestamp now,
    return webrtc::TimeDelta::PlusInfinity();
  }
  
@@ -7574,7 +7589,7 @@ index 558bdb4..c2e3813 100644
  OutstandingData::GetChunkStatesForTesting() const {
    std::vector<std::pair<TSN, State>> states;
 diff --git a/net/dcsctp/tx/outstanding_data.h b/net/dcsctp/tx/outstanding_data.h
-index 3278c80..2e672b8 100644
+index 3278c80..055f654 100644
 --- a/net/dcsctp/tx/outstanding_data.h
 +++ b/net/dcsctp/tx/outstanding_data.h
 @@ -76,6 +76,15 @@ class OutstandingData {
@@ -7593,10 +7608,20 @@ index 3278c80..2e672b8 100644
      // The set of lifecycle IDs that were acked using cumulative_tsn_ack.
      std::vector<LifecycleId> acked_lifecycle_ids;
      // The set of lifecycle IDs that were acked, but had been abandoned.
-@@ -152,6 +161,11 @@ class OutstandingData {
+@@ -152,6 +161,21 @@ class OutstandingData {
    // Nacks all outstanding data.
    void NackAll();
  
++  // With the congestion control ported from QUIC, count a miss for a
++  // retransmitted chunk only from SACKs that newly ack a TSN sent after the
++  // retransmission. RFC 9260 7.2.4 counts misses from any SACK, also from
++  // those that left before the retransmission could arrive; with a window of
++  // many packets that is three SACKs within a fraction of the round trip, so
++  // the chunk is taken for lost and sent again while still on its way.
++  void set_nack_retransmissions_after_newer_ack(bool v) {
++    nack_retransmissions_after_newer_ack_ = v;
++  }
++
 +  // Marks `tsn` for retransmission, if it is still outstanding: the QUIC loss
 +  // rules (see DcxBbr3) declared the packet that carried it lost. Returns true
 +  // if it was.
@@ -7605,7 +7630,7 @@ index 3278c80..2e672b8 100644
    // Creates a FORWARD-TSN chunk.
    ForwardTsnChunk CreateForwardTsn() const;
  
-@@ -163,6 +177,12 @@ class OutstandingData {
+@@ -163,6 +187,12 @@ class OutstandingData {
    // the chunk has ever been retransmitted, it will return `PlusInfinity()`.
    webrtc::TimeDelta MeasureRTT(webrtc::Timestamp now, UnwrappedTSN tsn) const;
  
@@ -7618,6 +7643,40 @@ index 3278c80..2e672b8 100644
    // Returns the internal state of all queued chunks. This is only used in
    // unit-tests.
    std::vector<std::pair<TSN, State>> GetChunkStatesForTesting() const;
+@@ -236,6 +266,16 @@ class OutstandingData {
+     // clears all nack counters.
+     void MarkAsRetransmitted();
+ 
++    // The next new TSN at the time this item was last retransmitted, if it
++    // was. A SACK says something about the retransmission only once it acks a
++    // TSN at or above it.
++    const std::optional<UnwrappedTSN>& retransmitted_before() const {
++      return retransmitted_before_;
++    }
++    void set_retransmitted_before(UnwrappedTSN tsn) {
++      retransmitted_before_ = tsn;
++    }
++
+     void MarkAsToBeRetransmitted() {
+       lifecycle_ = Lifecycle::kToBeRetransmitted;
+       ack_state_ = AckState::kNacked;
+@@ -321,6 +361,8 @@ class OutstandingData {
+ 
+     // The actual data to send/retransmit.
+     const Data data_;
++
++    std::optional<UnwrappedTSN> retransmitted_before_;
+   };
+ 
+   // Returns how large a chunk will be, serialized, carrying the data
+@@ -406,6 +448,7 @@ class OutstandingData {
+   // set, and removed when the cum-ack TSN reaches it. This is used to limit a
+   // FORWARD-TSN to reset streams past a "stream reset last assigned TSN".
+   webrtc::flat_set<UnwrappedTSN> stream_reset_breakpoint_tsns_;
++  bool nack_retransmissions_after_newer_ack_ = false;
+ };
+ }  // namespace dcsctp
+ #endif  // NET_DCSCTP_TX_OUTSTANDING_DATA_H_
 diff --git a/net/dcsctp/tx/pacing_sender.cc b/net/dcsctp/tx/pacing_sender.cc
 new file mode 100644
 index 0000000..4513f31
@@ -8436,7 +8495,7 @@ index 0000000..faab1de
 +
 +#endif  // NET_DCSCTP_TX_QUIC_GO_PACER_H_
 diff --git a/net/dcsctp/tx/retransmission_queue.cc b/net/dcsctp/tx/retransmission_queue.cc
-index 482fc5b..0fa441b 100644
+index 482fc5b..e721bc0 100644
 --- a/net/dcsctp/tx/retransmission_queue.cc
 +++ b/net/dcsctp/tx/retransmission_queue.cc
 @@ -10,9 +10,13 @@
@@ -8533,13 +8592,14 @@ index 482fc5b..0fa441b 100644
  }  // namespace
  
  RetransmissionQueue::RetransmissionQueue(
-@@ -83,7 +147,138 @@ RetransmissionQueue::RetransmissionQueue(
+@@ -83,7 +147,139 @@ RetransmissionQueue::RetransmissionQueue(
            tsn_unwrapper_.Unwrap(TSN(*my_initial_tsn - 1)),
            [this](StreamID stream_id, OutgoingMessageId message_id) {
              return send_queue_.Discard(stream_id, message_id);
 -          }) {}
 +          }) {
 +  if (Knobs().quiche || Knobs().quicgo || Knobs().bbr3) {
++    outstanding_data_.set_nack_retransmissions_after_newer_ack(true);
 +    QuicCongestionControl::Config config;
 +    config.mss = options_.mtu - SctpPacket::kHeaderSize;
 +    config.initial_window_packets = Knobs().iw;
@@ -8673,7 +8733,7 @@ index 482fc5b..0fa441b 100644
  
  bool RetransmissionQueue::IsConsistent() const {
    return true;
-@@ -111,6 +306,9 @@ void RetransmissionQueue::MaybeExitFastRecovery(
+@@ -111,6 +307,9 @@ void RetransmissionQueue::MaybeExitFastRecovery(
  void RetransmissionQueue::HandleIncreasedCumulativeTsnAck(
      size_t unacked_packet_bytes,
      size_t total_bytes_acked) {
@@ -8683,7 +8743,7 @@ index 482fc5b..0fa441b 100644
    // Allow some margin for classifying as fully utilized, due to e.g. that too
    // small packets (less than kMinimumFragmentedPayload) are not sent +
    // overhead.
-@@ -164,6 +362,14 @@ void RetransmissionQueue::HandleIncreasedCumulativeTsnAck(
+@@ -164,6 +363,14 @@ void RetransmissionQueue::HandleIncreasedCumulativeTsnAck(
  
  void RetransmissionQueue::HandlePacketLoss(
      UnwrappedTSN /* highest_tsn_acked */) {
@@ -8698,7 +8758,7 @@ index 482fc5b..0fa441b 100644
    if (!is_in_fast_recovery()) {
      // https://tools.ietf.org/html/rfc4960#section-7.2.4
      // "If not in Fast Recovery, adjust the ssthresh and cwnd of the
-@@ -262,6 +468,7 @@ bool RetransmissionQueue::IsSackValid(const SackChunk& sack) const {
+@@ -262,6 +469,7 @@ bool RetransmissionQueue::IsSackValid(const SackChunk& sack) const {
  }
  
  bool RetransmissionQueue::HandleSack(Timestamp now, const SackChunk& sack) {
@@ -8706,7 +8766,7 @@ index 482fc5b..0fa441b 100644
    if (!IsSackValid(sack)) {
      return false;
    }
-@@ -276,6 +483,22 @@ bool RetransmissionQueue::HandleSack(Timestamp now, const SackChunk& sack) {
+@@ -276,6 +484,22 @@ bool RetransmissionQueue::HandleSack(Timestamp now, const SackChunk& sack) {
    if (sack.gap_ack_blocks().empty()) {
      UpdateRTT(now, cumulative_tsn_ack);
    }
@@ -8729,7 +8789,7 @@ index 482fc5b..0fa441b 100644
  
    // Exit fast recovery before continuing processing, in case it needs to go
    // into fast recovery again due to new reported packet loss.
-@@ -310,6 +533,38 @@ bool RetransmissionQueue::HandleSack(Timestamp now, const SackChunk& sack) {
+@@ -310,6 +534,38 @@ bool RetransmissionQueue::HandleSack(Timestamp now, const SackChunk& sack) {
                         << old_unacked_packet_bytes << "), rwnd=" << rwnd_
                         << " (" << old_rwnd << ")";
  
@@ -8768,7 +8828,7 @@ index 482fc5b..0fa441b 100644
    if (cumulative_tsn_ack > old_last_cumulative_tsn_ack) {
      // https://tools.ietf.org/html/rfc4960#section-6.3.2
      // "Whenever a SACK is received that acknowledges the DATA chunk
-@@ -339,7 +594,7 @@ bool RetransmissionQueue::HandleSack(Timestamp now, const SackChunk& sack) {
+@@ -339,7 +595,7 @@ bool RetransmissionQueue::HandleSack(Timestamp now, const SackChunk& sack) {
    return true;
  }
  
@@ -8777,7 +8837,7 @@ index 482fc5b..0fa441b 100644
                                      UnwrappedTSN cumulative_tsn_ack) {
    // RTT updating is flawed in SCTP, as explained in e.g. Pedersen J, Griwodz C,
    // Halvorsen P (2006) Considerations of SCTP retransmission delays for thin
-@@ -353,7 +608,9 @@ void RetransmissionQueue::UpdateRTT(Timestamp now,
+@@ -353,7 +609,9 @@ void RetransmissionQueue::UpdateRTT(Timestamp now,
  
    if (rtt.IsFinite()) {
      on_new_rtt_(rtt);
@@ -8787,7 +8847,7 @@ index 482fc5b..0fa441b 100644
  }
  
  void RetransmissionQueue::HandleT3RtxTimerExpiry() {
-@@ -366,6 +623,14 @@ void RetransmissionQueue::HandleT3RtxTimerExpiry() {
+@@ -366,6 +624,14 @@ void RetransmissionQueue::HandleT3RtxTimerExpiry() {
    cwnd_ = 1 * options_.mtu;
    // Errata: https://datatracker.ietf.org/doc/html/rfc8540#section-3.11
    partial_bytes_acked_ = 0;
@@ -8802,7 +8862,7 @@ index 482fc5b..0fa441b 100644
  
    // https://tools.ietf.org/html/rfc4960#section-6.3.3
    // "For the destination address for which the timer expires, set RTO
-@@ -436,6 +701,10 @@ RetransmissionQueue::GetChunksForFastRetransmit(size_t bytes_in_packet) {
+@@ -436,6 +702,10 @@ RetransmissionQueue::GetChunksForFastRetransmit(size_t bytes_in_packet) {
        });
    ++rtx_packets_count_;
    rtx_bytes_count_ += bytes_retransmitted;
@@ -8813,7 +8873,7 @@ index 482fc5b..0fa441b 100644
  
    RTC_DLOG(LS_VERBOSE) << log_prefix_ << "Fast-retransmitting TSN "
                         << webrtc::StrJoin(to_be_sent, ",",
-@@ -457,6 +726,7 @@ std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
+@@ -457,6 +727,7 @@ std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
      size_t bytes_remaining_in_packet) {
    // Chunks are always padded to even divisible by four.
    RTC_DCHECK(IsDivisibleBy4(bytes_remaining_in_packet));
@@ -8821,7 +8881,7 @@ index 482fc5b..0fa441b 100644
  
    std::vector<std::pair<TSN, Data>> to_be_sent;
    size_t old_unacked_packet_bytes = unacked_packet_bytes();
-@@ -465,6 +735,13 @@ std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
+@@ -465,6 +736,13 @@ std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
    // Calculate the bandwidth budget (how many bytes that is allowed to be sent).
    size_t max_packet_bytes_allowed_by_cwnd =
        old_unacked_packet_bytes >= cwnd_ ? 0 : cwnd_ - old_unacked_packet_bytes;
@@ -8835,7 +8895,7 @@ index 482fc5b..0fa441b 100644
    size_t max_packet_bytes_allowed_by_rwnd =
        RoundUpTo4(rwnd() + data_chunk_header_size_);
  
-@@ -498,6 +775,23 @@ std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
+@@ -498,6 +776,23 @@ std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
      std::optional<SendQueue::DataToSend> chunk_opt =
          send_queue_.Produce(now, max_bytes - data_chunk_header_size_);
      if (!chunk_opt.has_value()) {
@@ -8859,7 +8919,7 @@ index 482fc5b..0fa441b 100644
        break;
      }
  
-@@ -523,6 +817,7 @@ std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
+@@ -523,6 +818,7 @@ std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
    }
  
    if (!to_be_sent.empty()) {
