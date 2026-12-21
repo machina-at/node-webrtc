@@ -9,6 +9,7 @@ require("./connect");
 require("./create-offer");
 require("./custom-settings"); // Seems a little slow...
 require("./data-channel-fixes");
+require("./dcsctp-congestion-control");
 require("./eventtarget");
 require("./destructor");
 require("./fd-setsize");
