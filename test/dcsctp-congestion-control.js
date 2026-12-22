@@ -78,6 +78,19 @@ const cases = [
     env: { DCX_BBR3: "1", DCX_PACING: "1" },
     trace: "bbr3 mode=",
   },
+  // DCX_BBR3_LO picks how a loss lowers bandwidth_lo (quiche's BBQ7/8/9).
+  // DCX_TEST_DROP_DATA_PACKET drops one packet in the middle, so the loss
+  // takes that path.
+  ...["7", "8", "9"].map((lo) => ({
+    name: `quiche BBRv3, DCX_BBR3_LO=${lo}, one packet lost`,
+    env: {
+      DCX_BBR3: "1",
+      DCX_PACING: "1",
+      DCX_BBR3_LO: lo,
+      DCX_TEST_DROP_DATA_PACKET: "40",
+    },
+    trace: "bbr3 mode=",
+  })),
 ];
 
 for (const { name, env, trace } of cases) {
