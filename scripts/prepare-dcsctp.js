@@ -2,8 +2,8 @@
 /* eslint no-console:0 */
 "use strict";
 
-// Fetches net/dcsctp at the commit the prebuilt libwebrtc was built from and
-// applies patches/dcsctp/dcsctp.patch to it. CMakeLists.txt compiles the
+// Fetches net/dcsctp and media/sctp at the commit the prebuilt libwebrtc was
+// built from and applies patches/dcsctp/dcsctp.patch to them. CMakeLists.txt compiles the
 // files listed in patches/dcsctp/sources.txt from here into the addon, so
 // that they are linked instead of the members of the same name in
 // libwebrtc.a / webrtc.lib.
@@ -11,6 +11,9 @@
 // The patch adds congestion control ported from QUIC (quiche Reno with PRR
 // and HyStart, quiche BBRv3, pacing), selected at run time with DCX_*
 // environment variables. With none of them set, dcSCTP behaves as before.
+// It also fixes media/sctp/dcsctp_transport.cc: a data channel that the remote
+// opens on a stream id whose previous channel is still waiting for its reset
+// to be answered no longer takes that answer as its own.
 //
 //   node scripts/prepare-dcsctp.js <prebuilt dir> <output dir>
 
@@ -81,19 +84,23 @@ async function main() {
   }
 
   fs.rmSync(outDir, { recursive: true, force: true });
-  const dcsctp = path.join(outDir, "net", "dcsctp");
-  fs.mkdirSync(dcsctp, { recursive: true });
-
-  const url = `https://webrtc.googlesource.com/src/+archive/${commit}/net/dcsctp.tar.gz`;
-  console.error(`GET ${url}`);
-  const response = await fetchWithRetry(url);
-  if (!response.ok) {
-    throw new Error(`GET ${url} returned ${response.status}`);
+  for (const dir of ["net/dcsctp", "media/sctp"]) {
+    const dest = path.join(outDir, ...dir.split("/"));
+    fs.mkdirSync(dest, { recursive: true });
+    const url = `https://webrtc.googlesource.com/src/+archive/${commit}/${dir}.tar.gz`;
+    console.error(`GET ${url}`);
+    const response = await fetchWithRetry(url);
+    if (!response.ok) {
+      throw new Error(`GET ${url} returned ${response.status}`);
+    }
+    const archive = path.join(
+      os.tmpdir(),
+      `${dir.replace("/", "-")}-${commit}.tar.gz`,
+    );
+    fs.writeFileSync(archive, Buffer.from(await response.arrayBuffer()));
+    run(TAR, ["-xzf", archive, "-C", dest]);
+    fs.rmSync(archive);
   }
-  const archive = path.join(os.tmpdir(), `dcsctp-${commit}.tar.gz`);
-  fs.writeFileSync(archive, Buffer.from(await response.arrayBuffer()));
-  run(TAR, ["-xzf", archive, "-C", dcsctp]);
-  fs.rmSync(archive);
 
   // The output dir is inside this repository; keep git from treating the
   // patch as one against the repository.

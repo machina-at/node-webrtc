@@ -15,3 +15,4 @@ net/dcsctp/tx/pacing_sender.cc
 net/dcsctp/tx/quic_congestion_control.cc
 net/dcsctp/tx/quic_go_pacer.cc
 net/dcsctp/tx/retransmission_queue.cc
+media/sctp/dcsctp_transport.cc

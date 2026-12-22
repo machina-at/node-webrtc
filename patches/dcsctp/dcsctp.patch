@@ -1,3 +1,113 @@
+diff --git a/media/sctp/dcsctp_transport.cc b/media/sctp/dcsctp_transport.cc
+index 9b96c19..71b1789 100644
+--- a/media/sctp/dcsctp_transport.cc
++++ b/media/sctp/dcsctp_transport.cc
+@@ -268,6 +268,19 @@ bool DcSctpTransport::OpenStream(int sid, PriorityValue priority) {
+ 
+   StreamState stream_state;
+   stream_state.priority = dcsctp::StreamPriority(priority.value());
++  auto previous =
++      stream_states_.find(dcsctp::StreamID(static_cast<uint16_t>(sid)));
++  if (previous != stream_states_.end()) {
++    // The previous data channel on this id was closed before its outgoing
++    // reset was answered (see DataChannelController::ReserveOrAllocateSid).
++    stream_state.stale_outgoing_resets =
++        previous->second.stale_outgoing_resets +
++        ((previous->second.closure_initiated ||
++          previous->second.incoming_reset_done) &&
++                 !previous->second.outgoing_reset_done
++             ? 1
++             : 0);
++  }
+   stream_states_.insert_or_assign(dcsctp::StreamID(static_cast<uint16_t>(sid)),
+                                   stream_state);
+   if (socket_) {
+@@ -619,10 +632,15 @@ void DcSctpTransport::OnStreamsResetPerformed(
+     auto it = stream_states_.find(stream_id);
+     if (it == stream_states_.end()) {
+       // Ignoring an outgoing stream reset for a closed stream
+-      return;
++      continue;
+     }
+ 
+     StreamState& stream_state = it->second;
++    if (stream_state.stale_outgoing_resets > 0) {
++      // The answer to a reset of the previous data channel on this id.
++      --stream_state.stale_outgoing_resets;
++      continue;
++    }
+     stream_state.outgoing_reset_done = true;
+ 
+     if (stream_state.incoming_reset_done) {
+@@ -646,7 +664,7 @@ void DcSctpTransport::OnIncomingStreamsReset(
+ 
+     auto it = stream_states_.find(stream_id);
+     if (it == stream_states_.end())
+-      return;
++      continue;
+ 
+     StreamState& stream_state = it->second;
+     stream_state.incoming_reset_done = true;
+diff --git a/media/sctp/dcsctp_transport.h b/media/sctp/dcsctp_transport.h
+index 26dd14c..e1b5939 100644
+--- a/media/sctp/dcsctp_transport.h
++++ b/media/sctp/dcsctp_transport.h
+@@ -142,6 +142,10 @@ class DcSctpTransport : public SctpTransportInternal,
+     bool incoming_reset_done = false;
+     // True when the local connection received OnStreamsResetPerformed
+     bool outgoing_reset_done = false;
++    // Outgoing resets that a closed data channel on this stream id still has
++    // in flight. The remote may open a new data channel on the id before
++    // they are answered; their answers belong to the old channel.
++    uint8_t stale_outgoing_resets = 0;
+     // Priority of the stream according to RFC 8831, section 6.4
+     dcsctp::StreamPriority priority =
+         dcsctp::StreamPriority(PriorityValue(Priority::kLow).value());
+diff --git a/net/dcsctp/socket/stream_reset_handler.cc b/net/dcsctp/socket/stream_reset_handler.cc
+index c4573e7..2a1280a 100644
+--- a/net/dcsctp/socket/stream_reset_handler.cc
++++ b/net/dcsctp/socket/stream_reset_handler.cc
+@@ -9,7 +9,9 @@
+  */
+ #include "net/dcsctp/socket/stream_reset_handler.h"
+ 
++#include <atomic>
+ #include <cstdint>
++#include <cstdlib>
+ #include <memory>
+ #include <optional>
+ #include <span>
+@@ -41,6 +43,19 @@
+ 
+ namespace dcsctp {
+ namespace {
++// DCX_TEST_DROP_RECONFIG_RESPONSE=<n> drops the n-th RE-CONFIG response that
++// this process sends, once. It is for tests only: it makes a response look
++// lost, so that the peer's request is retransmitted after its RTO.
++int ReconfigResponseToDrop() {
++  static const int n = [] {
++    const char* s = std::getenv("DCX_TEST_DROP_RECONFIG_RESPONSE");
++    return s ? std::atoi(s) : 0;
++  }();
++  return n;
++}
++std::atomic<int> reconfig_responses_sent{0};
++}  // namespace
++namespace {
+ using ::webrtc::TimeDelta;
+ using ResponseResult = ReconfigurationResponseParameter::Result;
+ 
+@@ -124,6 +139,10 @@ void StreamResetHandler::HandleReConfig(ReConfigChunk chunk) {
+   }
+ 
+   if (!responses->empty()) {
++    if (ReconfigResponseToDrop() > 0 &&
++        ++reconfig_responses_sent == ReconfigResponseToDrop()) {
++      return;
++    }
+     SctpPacket::Builder b = ctx_->PacketBuilder();
+     Parameters::Builder params_builder;
+     for (const auto& response : *responses) {
 diff --git a/net/dcsctp/socket/transmission_control_block.cc b/net/dcsctp/socket/transmission_control_block.cc
 index 84e22f2..0ae33d7 100644
 --- a/net/dcsctp/socket/transmission_control_block.cc

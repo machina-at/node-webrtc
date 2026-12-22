@@ -10,6 +10,7 @@ require("./create-offer");
 require("./custom-settings"); // Seems a little slow...
 require("./data-channel-fixes");
 require("./dcsctp-congestion-control");
+require("./data-channel-sid-reuse");
 require("./eventtarget");
 require("./destructor");
 require("./fd-setsize");
