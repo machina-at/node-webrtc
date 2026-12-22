@@ -358,14 +358,15 @@ index c79a03d..8de40a6 100644
    const VerificationTag peer_verification_tag_;
 diff --git a/net/dcsctp/tx/dcx_bbr3_cc.cc b/net/dcsctp/tx/dcx_bbr3_cc.cc
 new file mode 100644
-index 0000000..c1ba0e8
+index 0000000..bff7f85
 --- /dev/null
 +++ b/net/dcsctp/tx/dcx_bbr3_cc.cc
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,388 @@
 +#include "net/dcsctp/tx/dcx_bbr3_cc.h"
 +
 +#include <algorithm>
 +#include <chrono>
++#include <cstdlib>
 +#include <cstdio>
 +#include <string>
 +#include <limits>
@@ -419,6 +420,21 @@ index 0000000..c1ba0e8
 +      sender = std::make_unique<quic::Bbr3Sender>(
 +          QuicNow(), &rtt_stats, &unacked, initial_window_packets,
 +          max_window_packets, this, &stats, nullptr);
++      // DCX_BBR3_LO=7|8|9: how a loss lowers bandwidth_lo, with quiche's own
++      // connection options BBQ7 (bytes lost over min RTT), BBQ8 (share of
++      // the bytes in flight) and BBQ9 (share of the cwnd). Unset: quiche's
++      // default, 30% per round that had any loss.
++      static const int lo = [] {
++        const char* v = std::getenv("DCX_BBR3_LO");
++        return v ? std::atoi(v) : 0;
++      }();
++      if (lo == 7) {
++        sender->ApplyConnectionOptions({quic::kBBQ7});
++      } else if (lo == 8) {
++        sender->ApplyConnectionOptions({quic::kBBQ8});
++      } else if (lo == 9) {
++        sender->ApplyConnectionOptions({quic::kBBQ9});
++      }
 +    }
 +  }
 +
