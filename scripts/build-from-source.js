@@ -13,6 +13,29 @@ if (process.env.LIBWEBRTC_PREBUILT_DIR) {
   args.push(`--CDLIBWEBRTC_PREBUILT_DIR=${process.env.LIBWEBRTC_PREBUILT_DIR}`);
 }
 
+// dcSCTP with the congestion control from patches/dcsctp (see
+// scripts/prepare-dcsctp.js). Only for the prebuilt libwebrtc, whose commit is
+// known from its VERSIONS file.
+function prepareDcsctp() {
+  if (!process.env.LIBWEBRTC_PREBUILT_DIR) {
+    return;
+  }
+  const out = path.resolve(__dirname, "..", buildFolder, "dcsctp");
+  const { status } = spawnSync(
+    process.execPath,
+    [
+      path.join(__dirname, "prepare-dcsctp.js"),
+      process.env.LIBWEBRTC_PREBUILT_DIR,
+      out,
+    ],
+    { stdio: ["ignore", "ignore", "inherit"] },
+  );
+  if (status) {
+    throw new Error("prepare-dcsctp.js failed");
+  }
+  args.push(`--CDDCSCTP_PATCHED_DIR=${out.replace(/\\/g, "/")}`);
+}
+
 if (process.env.DEBUG) {
   args.push(...["--debug", "--CDCMAKE_EXPORT_COMPILE_COMMANDS=1"]);
 }
@@ -41,10 +64,15 @@ function main() {
     // Explicitly find the real rc.exe from the Windows SDK and pass it to
     // CMake, since cmake-js may still find the npm "rc" package otherwise.
     const { stdout } = spawnSync("where", ["rc.exe"], { encoding: "utf-8" });
-    if (stdout) {
-      args.push(`--CDCMAKE_RC_COMPILER="${stdout.replace(/\\/g, "/")}"`);
+    // `where` ends its output with a newline; passed on, it would cut the
+    // command line there and drop the arguments after it.
+    const rc = stdout && stdout.split(/\r?\n/)[0].trim();
+    if (rc) {
+      args.push(`--CDCMAKE_RC_COMPILER="${rc.replace(/\\/g, "/")}"`);
     }
   }
+
+  prepareDcsctp();
 
   console.log("Running cmake-js " + args.join(" "));
   let { status } = spawnSync(cmakeJs, ["configure", ...args], {

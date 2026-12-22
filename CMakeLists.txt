@@ -621,3 +621,41 @@ else()
     )
   endif()
 endif()
+
+# dcSCTP with congestion control ported from QUIC
+# -----------------------------------------------------------------------------
+#
+# scripts/prepare-dcsctp.js fetches net/dcsctp at the commit of the prebuilt
+# libwebrtc and applies patches/dcsctp/dcsctp.patch. The files that the patch
+# changes, and those that include a changed header, are compiled here and
+# linked into the addon as objects. The linker then never needs the members of
+# the same name in libwebrtc.a / webrtc.lib, so the archive stays as shipped.
+# What the patch adds is off unless a DCX_* environment variable turns it on.
+
+set(DCSCTP_PATCHED_DIR "" CACHE PATH
+  "net/dcsctp with patches/dcsctp applied, from scripts/prepare-dcsctp.js")
+
+if(DCSCTP_PATCHED_DIR)
+  file(STRINGS ${CMAKE_SOURCE_DIR}/patches/dcsctp/sources.txt dcsctp_sources)
+  list(TRANSFORM dcsctp_sources PREPEND ${DCSCTP_PATCHED_DIR}/)
+  add_library(dcsctp_patched OBJECT ${dcsctp_sources})
+  set_property(TARGET dcsctp_patched PROPERTY CXX_STANDARD 20)
+  set_property(TARGET dcsctp_patched PROPERTY POSITION_INDEPENDENT_CODE ON)
+  set_property(TARGET dcsctp_patched PROPERTY MSVC_RUNTIME_LIBRARY
+    "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  target_include_directories(dcsctp_patched BEFORE PRIVATE ${DCSCTP_PATCHED_DIR})
+  target_include_directories(dcsctp_patched PRIVATE
+    $<TARGET_PROPERTY:${MODULE},INCLUDE_DIRECTORIES>)
+  target_compile_definitions(dcsctp_patched PRIVATE
+    $<TARGET_PROPERTY:${MODULE},COMPILE_DEFINITIONS>)
+  # libwebrtc is built with RTTI, and these are libwebrtc's own sources, so
+  # drop the addon's -fno-rtti and warnings.
+  target_compile_options(dcsctp_patched PRIVATE
+    "$<FILTER:$<TARGET_PROPERTY:${MODULE},COMPILE_OPTIONS>,EXCLUDE,^(-fno-rtti|-W.*|-fsafe-buffer-usage-suggestions)$>")
+  if(WIN32)
+    target_compile_options(dcsctp_patched PRIVATE /GR /w)
+  else()
+    target_compile_options(dcsctp_patched PRIVATE -frtti -w)
+  endif()
+  target_sources(${MODULE} PRIVATE $<TARGET_OBJECTS:dcsctp_patched>)
+endif()
