@@ -109,10 +109,38 @@ index c4573e7..2a1280a 100644
      Parameters::Builder params_builder;
      for (const auto& response : *responses) {
 diff --git a/net/dcsctp/socket/transmission_control_block.cc b/net/dcsctp/socket/transmission_control_block.cc
-index 84e22f2..0ae33d7 100644
+index 84e22f2..de42e68 100644
 --- a/net/dcsctp/socket/transmission_control_block.cc
 +++ b/net/dcsctp/socket/transmission_control_block.cc
-@@ -87,6 +87,15 @@ TransmissionControlBlock::TransmissionControlBlock(
+@@ -10,6 +10,8 @@
+ #include "net/dcsctp/socket/transmission_control_block.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <cstdlib>
+ #include <cstddef>
+ #include <functional>
+ #include <memory>
+@@ -46,6 +48,18 @@
+ #include "rtc_base/strings/string_builder.h"
+ 
+ namespace dcsctp {
++namespace {
++// DCX_TEST_DROP_DATA_PACKET=<n> drops the n-th packet with DATA that this
++// process sends, once. It is for tests only: it makes a packet look lost.
++bool DropThisDataPacket() {
++  static const int n = [] {
++    const char* s = std::getenv("DCX_TEST_DROP_DATA_PACKET");
++    return s ? std::atoi(s) : 0;
++  }();
++  static std::atomic<int> sent{0};
++  return n > 0 && ++sent == n;
++}
++}  // namespace
+ using ::webrtc::TimeDelta;
+ using ::webrtc::Timestamp;
+ 
+@@ -87,6 +101,23 @@ TransmissionControlBlock::TransmissionControlBlock(
                         /*max_restarts=*/0,
                         /*max_backoff_duration=*/TimeDelta::PlusInfinity(),
                         webrtc::TaskQueueBase::DelayPrecision::kHigh))),
@@ -125,13 +153,83 @@ index 84e22f2..0ae33d7 100644
 +                       /*max_restarts=*/0,
 +                       /*max_backoff_duration=*/TimeDelta::PlusInfinity(),
 +                       webrtc::TaskQueueBase::DelayPrecision::kHigh))),
++      pto_timer_(timer_manager_.CreateTimer(
++          "pto",
++          absl::bind_front(&TransmissionControlBlock::OnPtoTimerExpiry, this),
++          TimerOptions(TimeDelta::Millis(1),
++                       TimerBackoffAlgorithm::kFixed,
++                       /*max_restarts=*/0,
++                       /*max_backoff_duration=*/TimeDelta::PlusInfinity(),
++                       webrtc::TaskQueueBase::DelayPrecision::kHigh))),
        my_verification_tag_(my_verification_tag),
        my_initial_tsn_(my_initial_tsn),
        peer_verification_tag_(peer_verification_tag),
-@@ -153,6 +162,13 @@ TimeDelta TransmissionControlBlock::OnRtxTimerExpiry() {
+@@ -125,6 +156,17 @@ TransmissionControlBlock::TransmissionControlBlock(
+ void TransmissionControlBlock::ObserveRTT(TimeDelta rtt) {
+   TimeDelta prev_rto = rto_.rto();
+   rto_.ObserveRTT(rtt);
++  // RFC 9002 section 5.3, without ack delay (SCTP does not report it).
++  if (rtt >= TimeDelta::Zero()) {
++    if (!pto_has_rtt_) {
++      pto_has_rtt_ = true;
++      pto_srtt_ = rtt;
++      pto_rttvar_ = rtt / 2;
++    } else {
++      pto_rttvar_ = 0.75 * pto_rttvar_ + 0.25 * (pto_srtt_ - rtt).Abs();
++      pto_srtt_ = 0.875 * pto_srtt_ + 0.125 * rtt;
++    }
++  }
+   RTC_DLOG(LS_VERBOSE) << log_prefix_ << "new rtt=" << webrtc::ToString(rtt)
+                        << ", srtt=" << webrtc::ToString(rto_.srtt())
+                        << ", rto=" << webrtc::ToString(rto_.rto()) << " ("
+@@ -153,6 +195,57 @@ TimeDelta TransmissionControlBlock::OnRtxTimerExpiry() {
    return TimeDelta::Zero();
  }
  
++TimeDelta TransmissionControlBlock::OnPtoTimerExpiry() {
++  if (!cookie_echo_chunk_.has_value() && retransmission_queue_.ProbeTail()) {
++    ++pto_count_;
++    pto_probe_pending_ = true;
++    SendBufferedPackets(callbacks_.Now());
++  }
++  return TimeDelta::Zero();
++}
++
++void TransmissionControlBlock::MaybeArmPto(bool data_sent) {
++  if (!retransmission_queue_.quic_enabled()) {
++    return;
++  }
++  if (retransmission_queue_.unacked_items() == 0) {
++    pto_timer_->Stop();
++    pto_count_ = 0;
++    return;
++  }
++  bool acked = pto_cumulative_tsn_ack_ !=
++               retransmission_queue_.last_cumulative_tsn_ack();
++  if (acked) {
++    pto_cumulative_tsn_ack_ = retransmission_queue_.last_cumulative_tsn_ack();
++    pto_count_ = 0;
++  }
++  if (!data_sent && !acked && pto_timer_->is_running()) {
++    return;
++  }
++  if (!pto_has_rtt_) {
++    return;
++  }
++  // RFC 9002 section 6.2.1, with kGranularity = 1 ms. The probe asks for an
++  // immediate SACK, so the peer's ack delay is not added.
++  TimeDelta pto = pto_srtt_ + std::max(4 * pto_rttvar_, TimeDelta::Millis(1));
++  pto = pto * (1 << std::min(pto_count_, 10));
++  if (pto >= rto_.rto()) {
++    // The T3-rtx timer fires first.
++    pto_timer_->Stop();
++    return;
++  }
++  pto_timer_->set_duration(TimeDelta::Millis((pto.us() + 999) / 1000));
++  pto_timer_->Stop();
++  pto_timer_->Start();
++}
++
 +TimeDelta TransmissionControlBlock::OnPacingTimerExpiry() {
 +  if (!cookie_echo_chunk_.has_value()) {
 +    SendBufferedPackets(callbacks_.Now());
@@ -142,19 +240,20 @@ index 84e22f2..0ae33d7 100644
  TimeDelta TransmissionControlBlock::OnDelayedAckTimerExpiry() {
    data_tracker_.HandleDelayedAckTimerExpiry();
    MaybeSendSack();
-@@ -217,7 +233,10 @@ void TransmissionControlBlock::MaybeSendFastRetransmit() {
+@@ -217,7 +310,11 @@ void TransmissionControlBlock::MaybeSendFastRetransmit() {
  
  void TransmissionControlBlock::SendBufferedPackets(SctpPacket::Builder& builder,
                                                     Timestamp now) {
 -  for (int packet_idx = 0; packet_idx < options_.max_burst; ++packet_idx) {
 +  // With pacing, the pacer limits bursts instead of `max_burst`.
 +  const bool paced = retransmission_queue_.pacing_enabled();
++  bool sent_data = false;
 +  for (int packet_idx = 0; paced || packet_idx < options_.max_burst;
 +       ++packet_idx) {
      // Only add control chunks to the first packet that is sent, if sending
      // multiple packets in one go (as allowed by the congestion window).
      if (packet_idx == 0) {
-@@ -247,8 +266,21 @@ void TransmissionControlBlock::SendBufferedPackets(SctpPacket::Builder& builder,
+@@ -247,8 +344,21 @@ void TransmissionControlBlock::SendBufferedPackets(SctpPacket::Builder& builder,
        }
      }
  
@@ -178,35 +277,82 @@ index 84e22f2..0ae33d7 100644
  
      if (!chunks.empty()) {
        // https://datatracker.ietf.org/doc/html/rfc9260#section-8.3
-@@ -275,6 +307,9 @@ void TransmissionControlBlock::SendBufferedPackets(SctpPacket::Builder& builder,
-     if (!packet_sender_.Send(builder, write_checksum)) {
-       break;
-     }
-+    if (pacing_blocked) {
+@@ -258,6 +368,17 @@ void TransmissionControlBlock::SendBufferedPackets(SctpPacket::Builder& builder,
+ 
+     bool set_immediate_sack_bit =
+         cwnd() < (options_.immediate_sack_under_cwnd_mtus * options_.mtu);
++    // RFC 7053 section 4.1: ask for an immediate SACK when nothing more is
++    // to be sent, so that the probe timeout need not wait for a delayed SACK,
++    // and on the probe itself.
++    if (retransmission_queue_.quic_enabled() && !chunks.empty() &&
++        (pto_probe_pending_ || retransmission_queue_.nothing_more_to_send())) {
++      set_immediate_sack_bit = true;
++      pto_probe_pending_ = false;
++    }
++    if (!chunks.empty()) {
++      sent_data = true;
++    }
+     for (auto& [tsn, data] : chunks) {
+       if (capabilities_.message_interleaving) {
+         builder.Add(IDataChunk(tsn, std::move(data), set_immediate_sack_bit));
+@@ -272,7 +393,12 @@ void TransmissionControlBlock::SendBufferedPackets(SctpPacket::Builder& builder,
+     // ECHO chunk."
+     bool write_checksum = !capabilities_.zero_checksum_enabled() ||
+                           cookie_echo_chunk_.has_value();
+-    if (!packet_sender_.Send(builder, write_checksum)) {
++    if (!chunks.empty() && DropThisDataPacket()) {
++      builder.Build(write_checksum);
++    } else if (!packet_sender_.Send(builder, write_checksum)) {
 +      break;
 +    }
++    if (pacing_blocked) {
+       break;
+     }
  
-     if (cookie_echo_chunk_.has_value()) {
-       // https://tools.ietf.org/html/rfc4960#section-5.1
+@@ -283,6 +409,7 @@ void TransmissionControlBlock::SendBufferedPackets(SctpPacket::Builder& builder,
+       break;
+     }
+   }
++  MaybeArmPto(sent_data);
+ }
+ 
+ std::string TransmissionControlBlock::ToString() const {
 diff --git a/net/dcsctp/socket/transmission_control_block.h b/net/dcsctp/socket/transmission_control_block.h
-index c79a03d..3a62df1 100644
+index c79a03d..8de40a6 100644
 --- a/net/dcsctp/socket/transmission_control_block.h
 +++ b/net/dcsctp/socket/transmission_control_block.h
-@@ -156,6 +156,8 @@ class TransmissionControlBlock : public Context {
+@@ -156,6 +156,13 @@ class TransmissionControlBlock : public Context {
    webrtc::TimeDelta OnRtxTimerExpiry();
    // Will be called when the delayed ack timer expires.
    webrtc::TimeDelta OnDelayedAckTimerExpiry();
 +  // Will be called when pacing allows the next packet to be sent.
 +  webrtc::TimeDelta OnPacingTimerExpiry();
++  // Will be called when the probe timeout (PTO) expires.
++  webrtc::TimeDelta OnPtoTimerExpiry();
++  // Starts, restarts or stops the probe timer after packets were sent or a
++  // SACK was received. Only with the QUIC congestion controllers.
++  void MaybeArmPto(bool data_sent);
  
    const absl::string_view log_prefix_;
    const DcSctpOptions options_;
-@@ -167,6 +169,8 @@ class TransmissionControlBlock : public Context {
+@@ -167,6 +174,20 @@ class TransmissionControlBlock : public Context {
    const std::unique_ptr<Timer> t3_rtx_;
    // Delayed ack timer, which triggers when acks should be sent (when delayed).
    const std::unique_ptr<Timer> delayed_ack_timer_;
 +  // Wakes up the sender when pacing has delayed the next packet.
 +  const std::unique_ptr<Timer> pacing_timer_;
++  // The probe timeout of QUIC (RFC 9002 section 6.2), for a lost last packet.
++  const std::unique_ptr<Timer> pto_timer_;
++  // Smoothed RTT and its variation for the probe timeout. Unlike `rto_`, the
++  // variation has no lower bound.
++  webrtc::TimeDelta pto_srtt_ = webrtc::TimeDelta::Zero();
++  webrtc::TimeDelta pto_rttvar_ = webrtc::TimeDelta::Zero();
++  bool pto_has_rtt_ = false;
++  // Probes sent since the cumulative TSN ack last moved.
++  int pto_count_ = 0;
++  std::optional<UnwrappedTSN> pto_cumulative_tsn_ack_;
++  // Set the SACK-IMMEDIATELY bit on the next DATA sent (the probe).
++  bool pto_probe_pending_ = false;
    const VerificationTag my_verification_tag_;
    const TSN my_initial_tsn_;
    const VerificationTag peer_verification_tag_;
@@ -8605,7 +8751,7 @@ index 0000000..faab1de
 +
 +#endif  // NET_DCSCTP_TX_QUIC_GO_PACER_H_
 diff --git a/net/dcsctp/tx/retransmission_queue.cc b/net/dcsctp/tx/retransmission_queue.cc
-index 482fc5b..e721bc0 100644
+index 482fc5b..97ffb15 100644
 --- a/net/dcsctp/tx/retransmission_queue.cc
 +++ b/net/dcsctp/tx/retransmission_queue.cc
 @@ -10,9 +10,13 @@
@@ -8947,17 +9093,31 @@ index 482fc5b..e721bc0 100644
                                      UnwrappedTSN cumulative_tsn_ack) {
    // RTT updating is flawed in SCTP, as explained in e.g. Pedersen J, Griwodz C,
    // Halvorsen P (2006) Considerations of SCTP retransmission delays for thin
-@@ -353,7 +609,9 @@ void RetransmissionQueue::UpdateRTT(Timestamp now,
+@@ -353,7 +609,23 @@ void RetransmissionQueue::UpdateRTT(Timestamp now,
  
    if (rtt.IsFinite()) {
      on_new_rtt_(rtt);
 +    return true;
    }
 +  return false;
++}
++
++bool RetransmissionQueue::ProbeTail() {
++  if (outstanding_data_.empty()) {
++    return false;
++  }
++  for (UnwrappedTSN tsn = outstanding_data_.highest_outstanding_tsn();
++       tsn > outstanding_data_.last_cumulative_tsn_ack(); tsn = UnwrappedTSN::AddTo(tsn, -1)) {
++    if (outstanding_data_.MarkLost(tsn)) {
++      Trace("pto");
++      return true;
++    }
++  }
++  return false;
  }
  
  void RetransmissionQueue::HandleT3RtxTimerExpiry() {
-@@ -366,6 +624,14 @@ void RetransmissionQueue::HandleT3RtxTimerExpiry() {
+@@ -366,6 +638,14 @@ void RetransmissionQueue::HandleT3RtxTimerExpiry() {
    cwnd_ = 1 * options_.mtu;
    // Errata: https://datatracker.ietf.org/doc/html/rfc8540#section-3.11
    partial_bytes_acked_ = 0;
@@ -8972,7 +9132,7 @@ index 482fc5b..e721bc0 100644
  
    // https://tools.ietf.org/html/rfc4960#section-6.3.3
    // "For the destination address for which the timer expires, set RTO
-@@ -436,6 +702,10 @@ RetransmissionQueue::GetChunksForFastRetransmit(size_t bytes_in_packet) {
+@@ -436,6 +716,10 @@ RetransmissionQueue::GetChunksForFastRetransmit(size_t bytes_in_packet) {
        });
    ++rtx_packets_count_;
    rtx_bytes_count_ += bytes_retransmitted;
@@ -8983,7 +9143,7 @@ index 482fc5b..e721bc0 100644
  
    RTC_DLOG(LS_VERBOSE) << log_prefix_ << "Fast-retransmitting TSN "
                         << webrtc::StrJoin(to_be_sent, ",",
-@@ -457,6 +727,7 @@ std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
+@@ -457,6 +741,7 @@ std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
      size_t bytes_remaining_in_packet) {
    // Chunks are always padded to even divisible by four.
    RTC_DCHECK(IsDivisibleBy4(bytes_remaining_in_packet));
@@ -8991,7 +9151,7 @@ index 482fc5b..e721bc0 100644
  
    std::vector<std::pair<TSN, Data>> to_be_sent;
    size_t old_unacked_packet_bytes = unacked_packet_bytes();
-@@ -465,6 +736,13 @@ std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
+@@ -465,6 +750,13 @@ std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
    // Calculate the bandwidth budget (how many bytes that is allowed to be sent).
    size_t max_packet_bytes_allowed_by_cwnd =
        old_unacked_packet_bytes >= cwnd_ ? 0 : cwnd_ - old_unacked_packet_bytes;
@@ -9005,7 +9165,7 @@ index 482fc5b..e721bc0 100644
    size_t max_packet_bytes_allowed_by_rwnd =
        RoundUpTo4(rwnd() + data_chunk_header_size_);
  
-@@ -498,6 +776,23 @@ std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
+@@ -498,6 +790,23 @@ std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
      std::optional<SendQueue::DataToSend> chunk_opt =
          send_queue_.Produce(now, max_bytes - data_chunk_header_size_);
      if (!chunk_opt.has_value()) {
@@ -9029,7 +9189,7 @@ index 482fc5b..e721bc0 100644
        break;
      }
  
-@@ -523,6 +818,7 @@ std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
+@@ -523,6 +832,7 @@ std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
    }
  
    if (!to_be_sent.empty()) {
@@ -9038,7 +9198,7 @@ index 482fc5b..e721bc0 100644
      // "Every time a DATA chunk is sent to any address (including a
      // retransmission), if the T3-rtx timer of that address is not running,
 diff --git a/net/dcsctp/tx/retransmission_queue.h b/net/dcsctp/tx/retransmission_queue.h
-index 7ab1aad..f1bc63f 100644
+index 7ab1aad..835ad7e 100644
 --- a/net/dcsctp/tx/retransmission_queue.h
 +++ b/net/dcsctp/tx/retransmission_queue.h
 @@ -13,6 +13,7 @@
@@ -9079,7 +9239,34 @@ index 7ab1aad..f1bc63f 100644
    // Returns the internal state of all queued chunks. This is only used in
    // unit-tests.
    std::vector<std::pair<TSN, OutstandingData::State>> GetChunkStatesForTesting()
-@@ -182,7 +198,22 @@ class RetransmissionQueue {
+@@ -128,6 +144,26 @@ class RetransmissionQueue {
+   // Returns the number of DATA chunks that are in-flight.
+   size_t unacked_items() const { return outstanding_data_.unacked_items(); }
+ 
++  // True when the QUIC congestion controllers (DCX_*) are used.
++  bool quic_enabled() const { return quic_cc_ != nullptr; }
++
++  // True when there is nothing more to send: no message waits in the send
++  // queue and no chunk waits to be retransmitted.
++  bool nothing_more_to_send() const {
++    return send_queue_.total_buffered_amount() == 0 &&
++           !outstanding_data_.has_data_to_be_retransmitted();
++  }
++
++  // The cumulative TSN ack of the last SACK.
++  UnwrappedTSN last_cumulative_tsn_ack() const {
++    return outstanding_data_.last_cumulative_tsn_ack();
++  }
++
++  // For the probe timeout (RFC 9002 section 6.2): marks the newest chunk that
++  // is still in flight to be retransmitted, without telling the congestion
++  // controller of a loss. Returns false if nothing is in flight.
++  bool ProbeTail();
++
+   // Given the current time `now`, it will evaluate if there are chunks that
+   // have expired and that need to be discarded. It returns true if a
+   // FORWARD-TSN should be sent.
+@@ -182,7 +218,22 @@ class RetransmissionQueue {
  
    // When a SACK chunk is received, this method will be called which _may_ call
    // into the `RetransmissionTimeout` to update the RTO.
@@ -9103,7 +9290,7 @@ index 7ab1aad..f1bc63f 100644
  
    // If the congestion control is in "fast recovery mode", this may be exited
    // now.
-@@ -251,6 +282,21 @@ class RetransmissionQueue {
+@@ -251,6 +302,21 @@ class RetransmissionQueue {
    // cumulative acked. Note that it also contains chunks that have been acked in
    // gap ack blocks.
    OutstandingData outstanding_data_;
