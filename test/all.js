@@ -36,5 +36,6 @@ require("./rtp-sender-set-parameters");
 require("./rtcrtpsender");
 require("./rtcvideosink");
 require("./rtcvideosource");
+require("./rtcvideosource-playout-delay");
 require("./send-arraybuffer");
 require("./sessiondesc");

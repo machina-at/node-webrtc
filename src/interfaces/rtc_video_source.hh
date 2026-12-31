@@ -77,11 +77,14 @@ private:
 
   Napi::Value GetIsScreencast(const Napi::CallbackInfo &);
   Napi::Value GetNeedsDenoising(const Napi::CallbackInfo &);
+  Napi::Value GetPlayoutDelay(const Napi::CallbackInfo &);
+  void SetPlayoutDelay(const Napi::CallbackInfo &, const Napi::Value &);
 
   Napi::Value CreateTrack(const Napi::CallbackInfo &);
   Napi::Value OnFrame(const Napi::CallbackInfo &);
 
   webrtc::scoped_refptr<RTCVideoTrackSource> _source;
+  std::optional<int> _playoutDelay;
   OwnedWrap<MediaStreamTrack> _track_wrap;
 };
 

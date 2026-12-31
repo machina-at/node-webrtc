@@ -66,11 +66,19 @@ export interface RTCVideoData {
 export interface RTCVideoSourceInit {
   isScreencast?: boolean; // default = false
   needsDenoising?: boolean;
+  playoutDelay?: number | null; // default = null (left to the receiver)
 }
 
 export interface RTCVideoSource {
   readonly isScreencast: boolean;
   readonly needsDenoising?: boolean;
+  /**
+   * How long, in ms, the receiver should hold each frame before showing it
+   * (the RTP playout-delay extension, min = max). 0 shows frames as soon as
+   * they arrive, trading smoothness for latency. Sent in units of 10 ms.
+   * May be changed at any time; null leaves it to the receiver.
+   */
+  playoutDelay: number | null;
   createTrack(): MediaStreamTrack;
   onFrame(data: RTCVideoFrame): void;
 }

@@ -29,6 +29,7 @@
 #include <webrtc/rtc_base/thread.h>
 
 #include "src/functional/maybe.hh"
+#include "src/webrtc/playout_delay_encoder_factory.hh"
 #include "src/webrtc/test_audio_device_module.hh"
 
 namespace node_webrtc {
@@ -98,7 +99,8 @@ PeerConnectionFactory::PeerConnectionFactory(const Napi::CallbackInfo &info)
       _workerThread.get(), _workerThread.get(), _signalingThread.get(),
       _audioDeviceModule, webrtc::CreateBuiltinAudioEncoderFactory(),
       webrtc::CreateBuiltinAudioDecoderFactory(),
-      webrtc::CreateBuiltinVideoEncoderFactory(),
+      CreatePlayoutDelayEncoderFactory(
+          webrtc::CreateBuiltinVideoEncoderFactory()),
       webrtc::CreateBuiltinVideoDecoderFactory(), nullptr, nullptr);
   assert(_factory);
 

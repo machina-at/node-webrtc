@@ -19,8 +19,11 @@
 #include "src/dictionaries/webrtc/video_frame_buffer.hh"
 #include "src/functional/maybe.hh"
 #include "src/interfaces/media_stream_track.hh"
+#include "src/webrtc/playout_delay_encoder_factory.hh"
 
 #include <chrono>
+#include <cmath>
+#include <string>
 
 namespace node_webrtc {
 
@@ -57,6 +60,10 @@ Napi::Value RTCVideoSource::New(const Napi::CallbackInfo &info) {
   _source = new webrtc::RefCountedObject<RTCVideoTrackSource>(init.isScreencast,
                                                               needsDenoising);
 
+  if (info[0].IsObject()) {
+    SetPlayoutDelay(info, info[0].As<Napi::Object>().Get("playoutDelay"));
+  }
+
   return info.Env().Undefined();
 }
 
@@ -80,6 +87,7 @@ Napi::Value RTCVideoSource::OnFrame(const Napi::CallbackInfo &info) {
   webrtc::VideoFrame::Builder builder;
   auto frame = builder.set_timestamp_us(static_cast<int64_t>(nowInUs))
                    .set_video_frame_buffer(buffer)
+                   .set_id(PlayoutDelayToFrameId(_playoutDelay))
                    .build();
   _source->PushFrame(frame);
   return info.Env().Undefined();
@@ -97,6 +105,30 @@ Napi::Value RTCVideoSource::GetIsScreencast(const Napi::CallbackInfo &info) {
   return result;
 }
 
+Napi::Value RTCVideoSource::GetPlayoutDelay(const Napi::CallbackInfo &info) {
+  return _playoutDelay ? Napi::Number::New(info.Env(), *_playoutDelay)
+                       : info.Env().Null();
+}
+
+void RTCVideoSource::SetPlayoutDelay(const Napi::CallbackInfo &info,
+                                     const Napi::Value &value) {
+  if (value.IsNull() || value.IsUndefined()) {
+    _playoutDelay = std::nullopt;
+    return;
+  }
+  auto delay = value.IsNumber() ? value.As<Napi::Number>().DoubleValue() : -1;
+  if (!(delay >= 0 && delay <= kMaxPlayoutDelayMs) ||
+      std::trunc(delay) != delay) {
+    Napi::RangeError::New(info.Env(),
+                          "playoutDelay must be an integer from 0 to " +
+                              std::to_string(kMaxPlayoutDelayMs) +
+                              " (ms), or null.")
+        .ThrowAsJavaScriptException();
+    return;
+  }
+  _playoutDelay = static_cast<int>(delay);
+}
+
 void RTCVideoSource::Init(Napi::Env env, Napi::Object exports) {
   Napi::HandleScope scope(env);
 
@@ -107,7 +139,9 @@ void RTCVideoSource::Init(Napi::Env env, Napi::Object exports) {
        InstanceAccessor("needsDenoising", &RTCVideoSource::GetNeedsDenoising,
                         nullptr),
        InstanceAccessor("isScreencast", &RTCVideoSource::GetIsScreencast,
-                        nullptr)});
+                        nullptr),
+       InstanceAccessor("playoutDelay", &RTCVideoSource::GetPlayoutDelay,
+                        &RTCVideoSource::SetPlayoutDelay)});
 
   constructor() = Napi::Persistent(func);
   constructor().SuppressDestruct();

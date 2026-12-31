@@ -194,6 +194,7 @@ handling I420 frames. These can be useful when converting to and from RGBA.
 interface RTCVideoSource {
   readonly attribute boolean isScreencast;
   readonly attribute boolean? needsDenoising;
+  attribute unsigned long? playoutDelay;
   MediaStreamTrack createTrack();
   void onFrame(RTCVideoFrame frame);
 };
@@ -201,6 +202,7 @@ interface RTCVideoSource {
 dictionary RTCVideoSourceInit {
   boolean isScreencast = false;
   boolean needsDenoising;
+  unsigned long? playoutDelay = null;
 };
 
 dictionary RTCVideoFrame {
@@ -215,6 +217,13 @@ dictionary RTCVideoFrame {
    source is the RTCVideoSource.
  * Calling `onFrame` with an RTCVideoFrame pushes a new video frame to every
    non-stopped local video MediaStreamTrack created with `createTrack`.
+ * `playoutDelay` is how long, in ms, the receiver should hold each frame before
+   showing it (the RTP
+   [playout-delay](https://webrtc.googlesource.com/src/+/refs/heads/main/docs/native-code/rtp-hdrext/playout-delay/README.md)
+   extension, min = max). 0 shows frames as soon as they arrive, which suits
+   remote control. `null` leaves it to the receiver. It is sent in units of
+   10 ms, may be changed at any time, and throws a RangeError outside 0 to
+   40950.
  * An RTCVideoFrame represents an I420 frame.
  * RTCVideoFrame `rotation` is either 0, 90, 180, or 270.
 
