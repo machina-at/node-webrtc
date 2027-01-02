@@ -36,16 +36,18 @@ async function connectThroughRelay(
       timers.add(timer);
     };
   }
-  const addresses = {};
-  // ICE also pings from the other network interfaces. Relaying those would let
-  // it move between pairs, which restarts the bandwidth estimate.
+  const candidates = {};
+  const sources = {};
+  // ICE pings from every network interface. Relaying more than the first one
+  // would let it move between pairs, which restarts the bandwidth estimate.
   function relay(from, pipeTo, to, socket) {
-    return (data, { port }) => {
-      if (port !== addresses[from]?.port) {
+    return (data, source) => {
+      sources[from] ??= source;
+      if (source.port !== sources[from].port) {
         return;
       }
       pipeTo(data.length, () => {
-        const { port, address } = addresses[to];
+        const { port, address } = sources[to] ?? candidates[to];
         socket.send(data, port, address);
       });
     };
@@ -70,7 +72,7 @@ async function connectThroughRelay(
   }
   async function redirect(found, name, other, socket) {
     const { candidate, fields } = await found;
-    addresses[name] = { address: fields[4], port: Number(fields[5]) };
+    candidates[name] = { address: fields[4], port: Number(fields[5]) };
     fields[4] = "127.0.0.1";
     fields[5] = String(socket.address().port);
     await other.addIceCandidate({
