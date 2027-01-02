@@ -11,12 +11,17 @@
 
 #include <memory>
 
+#include <webrtc/api/audio/builtin_audio_processing_builder.h>
 #include <webrtc/api/audio/create_audio_device_module.h>
 #include <webrtc/api/audio_codecs/builtin_audio_decoder_factory.h>
 #include <webrtc/api/audio_codecs/builtin_audio_encoder_factory.h>
-#include <webrtc/api/create_peerconnection_factory.h>
+#include <webrtc/api/create_modular_peer_connection_factory.h>
+#include <webrtc/api/enable_media.h>
 #include <webrtc/api/environment/environment_factory.h>
+#include <webrtc/api/field_trials.h>
 #include <webrtc/api/peer_connection_interface.h>
+#include <webrtc/api/rtc_event_log/rtc_event_log_factory.h>
+#include <webrtc/api/transport/goog_cc_factory.h>
 #include <webrtc/api/video_codecs/builtin_video_decoder_factory.h>
 #include <webrtc/api/video_codecs/builtin_video_encoder_factory.h>
 #include <webrtc/api/video_codecs/video_decoder_factory.h>
@@ -30,6 +35,7 @@
 
 #include "src/functional/maybe.hh"
 #include "src/webrtc/playout_delay_encoder_factory.hh"
+#include "src/webrtc/queue_aware_network_controller.hh"
 #include "src/webrtc/test_audio_device_module.hh"
 
 namespace node_webrtc {
@@ -57,7 +63,10 @@ PeerConnectionFactory::PeerConnectionFactory(const Napi::CallbackInfo &info)
   // TODO(mroberts): Read `audioLayer` from some PeerConnectionFactoryOptions?
   auto audioLayer = MakeNothing<webrtc::AudioDeviceModule::AudioLayer>();
 
-  _environment = webrtc::CreateEnvironment();
+  // Without this trial, libwebrtc ignores `network_controller_factory`.
+  _environment =
+      webrtc::CreateEnvironment(std::make_unique<webrtc::FieldTrials>(
+          "WebRTC-Bwe-InjectedCongestionController/Enabled/"));
 
   _workerThread = webrtc::Thread::CreateWithSocketServer();
   assert(_workerThread);
@@ -95,13 +104,31 @@ PeerConnectionFactory::PeerConnectionFactory(const Napi::CallbackInfo &info)
   assert(result);
   (void)result;
 
-  _factory = webrtc::CreatePeerConnectionFactory(
-      _workerThread.get(), _workerThread.get(), _signalingThread.get(),
-      _audioDeviceModule, webrtc::CreateBuiltinAudioEncoderFactory(),
-      webrtc::CreateBuiltinAudioDecoderFactory(),
-      CreatePlayoutDelayEncoderFactory(
-          webrtc::CreateBuiltinVideoEncoderFactory()),
-      webrtc::CreateBuiltinVideoDecoderFactory(), nullptr, nullptr);
+  webrtc::PeerConnectionFactoryDependencies dependencies;
+  dependencies.network_thread = _workerThread.get();
+  dependencies.worker_thread = _workerThread.get();
+  dependencies.signaling_thread = _signalingThread.get();
+  dependencies.socket_factory = _workerThread->socketserver();
+  dependencies.event_log_factory =
+      std::make_unique<webrtc::RtcEventLogFactory>();
+  dependencies.env = *_environment;
+  dependencies.network_controller_factory =
+      CreateQueueAwareNetworkControllerFactory(
+          std::make_unique<webrtc::GoogCcNetworkControllerFactory>());
+  dependencies.adm = _audioDeviceModule;
+  dependencies.audio_encoder_factory =
+      webrtc::CreateBuiltinAudioEncoderFactory();
+  dependencies.audio_decoder_factory =
+      webrtc::CreateBuiltinAudioDecoderFactory();
+  dependencies.audio_processing_builder =
+      std::make_unique<webrtc::BuiltinAudioProcessingBuilder>();
+  dependencies.video_encoder_factory = CreatePlayoutDelayEncoderFactory(
+      webrtc::CreateBuiltinVideoEncoderFactory());
+  dependencies.video_decoder_factory =
+      webrtc::CreateBuiltinVideoDecoderFactory();
+  webrtc::EnableMedia(dependencies);
+  _factory =
+      webrtc::CreateModularPeerConnectionFactory(std::move(dependencies));
   assert(_factory);
 
   webrtc::PeerConnectionFactoryInterface::Options options;

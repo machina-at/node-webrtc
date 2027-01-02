@@ -37,5 +37,6 @@ require("./rtcrtpsender");
 require("./rtcvideosink");
 require("./rtcvideosource");
 require("./rtcvideosource-playout-delay");
+require("./queue-aware-bandwidth");
 require("./send-arraybuffer");
 require("./sessiondesc");
