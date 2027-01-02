@@ -37,24 +37,21 @@ async function connectThroughRelay(
     };
   }
   const addresses = {};
-  const to2 = pipe(kbps);
-  const to1 = pipe(Infinity);
-  near1.on("message", (data, from) => {
-    addresses.pc1 = from;
-    to2(data.length, () => {
-      if (addresses.pc2) {
-        near2.send(data, addresses.pc2.port, addresses.pc2.address);
+  // ICE also pings from the other network interfaces. Relaying those would let
+  // it move between pairs, which restarts the bandwidth estimate.
+  function relay(from, pipeTo, to, socket) {
+    return (data, { port }) => {
+      if (port !== addresses[from]?.port) {
+        return;
       }
-    });
-  });
-  near2.on("message", (data, from) => {
-    addresses.pc2 = from;
-    to1(data.length, () => {
-      if (addresses.pc1) {
-        near1.send(data, addresses.pc1.port, addresses.pc1.address);
-      }
-    });
-  });
+      pipeTo(data.length, () => {
+        const { port, address } = addresses[to];
+        socket.send(data, port, address);
+      });
+    };
+  }
+  near1.on("message", relay("pc1", pipe(kbps), "pc2", near2));
+  near2.on("message", relay("pc2", pipe(Infinity), "pc1", near1));
 
   // Hands the relay's address to the other side instead of the real one.
   function firstHostCandidate(pc) {
@@ -73,7 +70,7 @@ async function connectThroughRelay(
   }
   async function redirect(found, name, other, socket) {
     const { candidate, fields } = await found;
-    addresses[name] ??= { address: fields[4], port: Number(fields[5]) };
+    addresses[name] = { address: fields[4], port: Number(fields[5]) };
     fields[4] = "127.0.0.1";
     fields[5] = String(socket.address().port);
     await other.addIceCandidate({

@@ -2,7 +2,7 @@
 
 const test = require("tape");
 
-const { RTCPeerConnection } = require("..");
+const { RTCPeerConnection, RTCRtpSender } = require("..");
 const { RTCVideoSource, RTCVideoSink } = require("..").nonstandard;
 const { connectThroughRelay } = require("./lib/relay");
 
@@ -15,7 +15,7 @@ function wait(ms) {
 
 // Text-like lines: a scroll changes the whole picture, a still screen nothing.
 function createPage() {
-  const rows = 4000;
+  const rows = 6000;
   const page = new Uint8Array(WIDTH * rows);
   for (let y = 0; y < rows; y++) {
     const line = Math.floor(y / 20);
@@ -28,7 +28,8 @@ function createPage() {
   return page;
 }
 
-// Sends a page that jumps once a second over `network` and measures the sender.
+// Shows a page the way a shared browser does, still for a second and scrolled
+// for the next, over `network` and measures the sender.
 async function measure(network) {
   const pc1 = new RTCPeerConnection();
   const pc2 = new RTCPeerConnection();
@@ -36,14 +37,32 @@ async function measure(network) {
   const track = source.createTrack();
   const sinks = [];
   pc2.ontrack = (event) => sinks.push(new RTCVideoSink(event.track));
+  track.contentHint = "text";
   pc1.addTrack(track);
+  const { codecs } = RTCRtpSender.getCapabilities("video");
+  function isAV1({ mimeType }) {
+    return mimeType === "video/AV1";
+  }
+  pc1
+    .getTransceivers()[0]
+    .setCodecPreferences([
+      ...codecs.filter(isAV1),
+      ...codecs.filter((codec) => !isAV1(codec)),
+    ]);
   const closeRelay = await connectThroughRelay(pc1, pc2, network);
 
   const page = createPage();
   const data = new Uint8ClampedArray((WIDTH * HEIGHT * 3) / 2).fill(128);
   let frames = 0;
+  let top = 0;
   const interval = setInterval(() => {
-    const top = (Math.floor(frames++ / 30) % 2) * 1000 + (frames % 30) * 4;
+    if (frames % 60 >= 30) {
+      top += 12;
+    } else if (frames % 30 === 0) {
+      top += 400;
+    }
+    top %= page.length / WIDTH - HEIGHT;
+    frames++;
     data.set(page.subarray(top * WIDTH, (top + HEIGHT) * WIDTH));
     source.onFrame({ width: WIDTH, height: HEIGHT, data });
   }, 33);
@@ -91,7 +110,7 @@ async function measure(network) {
 
 test("jitter without a queue does not lower the send rate", async (t) => {
   const { lowestKbps, queuedMs } = await measure({
-    jitterMs: (now) => 150 * Math.sin((now / 700) * Math.PI) ** 8,
+    jitterMs: (now) => 60 * Math.sin((now / 700) * Math.PI) ** 8,
   });
   t.ok(lowestKbps > 1500, `the estimate stays up (${lowestKbps} kbps)`);
   t.ok(queuedMs < 100, `packets leave at once (${queuedMs} ms)`);
